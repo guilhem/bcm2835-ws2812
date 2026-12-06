@@ -68,12 +68,11 @@ struct ws2812 {
 	size_t buffer_bytes;
 	u32 rate, reset_us;
 	unsigned int registered;
-	bool ready, stopping;
+	bool pwm_running, ready, stopping;
 };
 
-static int ws2812_stop(struct ws2812 *ctl)
+static void ws2812_stop(struct ws2812 *ctl)
 {
-	u32 errors;
 	/* SBIT1/2=0 and RPTL1/2=0 leave the idle outputs low. */
 	writel(0, ctl->regs + PWM_DMAC);
 	/* Configure the FIFO consumer before clearing/refilling it (BCM2835 p146). */
@@ -81,9 +80,8 @@ static int ws2812_stop(struct ws2812 *ctl)
 	       PWM_CTL_USEF2 | PWM_CTL_CLRF1, ctl->regs + PWM_CTL);
 	readl(ctl->regs + PWM_CTL);
 	usleep_range(ctl->reset_us, ctl->reset_us + 100);
-	errors = readl(ctl->regs + PWM_STA) & PWM_ERRORS;
 	writel(PWM_ERRORS | PWM_STA_GAPO1 | PWM_STA_GAPO2, ctl->regs + PWM_STA);
-	return errors ? -EIO : 0;
+	ctl->pwm_running = false;
 }
 
 static void ws2812_dma_done(void *data)
@@ -114,7 +112,6 @@ static int ws2812_send(struct ws2812 *ctl)
 	unsigned int i;
 	int ret, stop_ret;
 
-	ws2812_stop(ctl);
 	ws2812_encode(ctl->buffer, ctl->desired);
 	reinit_completion(&ctl->done);
 	desc = dmaengine_prep_slave_single(ctl->dma, ctl->buffer_dma,
@@ -128,17 +125,21 @@ static int ws2812_send(struct ws2812 *ctl)
 	if (ret)
 		goto stop_dma;
 
-	/* Prefill the shared 16-word FIFO with low bits before starting PWM. */
-	for (i = 0; i < 16; i++)
-		writel(0, ctl->regs + PWM_FIFO);
-	writel(32, ctl->regs + PWM_RNG1);
-	writel(32, ctl->regs + PWM_RNG2);
-	writel(PWM_DMAC_EN | PWM_DMAC_THRESH, ctl->regs + PWM_DMAC);
-	/* BCM2837 channel 2 stalls unless both FIFO serializers run. */
-	writel(PWM_CTL_MODE1 | PWM_CTL_USEF1 | PWM_CTL_PWEN1 |
-	       PWM_CTL_MODE2 | PWM_CTL_USEF2 | PWM_CTL_PWEN2, ctl->regs + PWM_CTL);
-	/* Start FIFO consumers before paced DMA to avoid intermittent stalls. */
+	if (!ctl->pwm_running) {
+		writel(32, ctl->regs + PWM_RNG1);
+		writel(32, ctl->regs + PWM_RNG2);
+		/* A full FIFO holds off DREQ until the serializers start. */
+		for (i = 0; i < 16; i++)
+			writel(0, ctl->regs + PWM_FIFO);
+		writel(PWM_DMAC_EN | PWM_DMAC_THRESH, ctl->regs + PWM_DMAC);
+	}
 	dma_async_issue_pending(ctl->dma);
+	if (!ctl->pwm_running) {
+		/* Start both consumers together with paced DMA already armed. */
+		writel(PWM_CTL_MODE1 | PWM_CTL_USEF1 | PWM_CTL_PWEN1 |
+		       PWM_CTL_MODE2 | PWM_CTL_USEF2 | PWM_CTL_PWEN2, ctl->regs + PWM_CTL);
+		ctl->pwm_running = true;
+	}
 
 	if (!wait_for_completion_timeout(&ctl->done,
 					 msecs_to_jiffies(DMA_TIMEOUT_MS))) {
@@ -172,8 +173,12 @@ stop_dma:
 	stop_ret = dmaengine_terminate_sync(ctl->dma);
 	if (!ret)
 		ret = stop_ret;
-	stop_ret = ws2812_stop(ctl);
-	return ret ? ret : stop_ret;
+	if (ret)
+		ws2812_stop(ctl);
+	/* The zero suffix holds reset low. Keep the two FIFO consumers in
+	 * lockstep across successful frames; the empty FIFO idles low.
+	 */
+	return ret;
 }
 
 static int ws2812_desired(struct ws2812_led *led, enum led_brightness brightness)
@@ -265,6 +270,7 @@ static void ws2812_quiesce(struct ws2812 *ctl)
 		ret = ws2812_send(ctl);
 		if (ret)
 			dev_warn(ctl->dev, "black frame failed: %d\n", ret);
+		ws2812_stop(ctl);
 	}
 	mutex_unlock(&ctl->lock);
 }

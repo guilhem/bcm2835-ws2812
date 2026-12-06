@@ -37,6 +37,7 @@ struct ws2812 {
 	dma_addr_t buffer_dma;
 	size_t buffer_bytes;
 	u32 rate, reset_us;
+	bool pwm_running;
 };
 
 static u32 readl(const void *addr);
@@ -61,7 +62,7 @@ static void dev_err(struct device *dev, const char *format, ...);
 static u32 regs[10];
 static struct dma_async_tx_descriptor descriptor;
 static enum { SUCCESS, DMA_TIMEOUT, FIFO_TIMEOUT } scenario;
-static unsigned int prefill, terminations, diagnostics, clears;
+static unsigned int prefill, starts, terminations, diagnostics, clears;
 static bool readback, reset_held, dma_live;
 static char diagnostic[256];
 
@@ -83,8 +84,9 @@ static void writel(u32 value, void *addr)
 			clears++;
 		} else if (value & PWM_CTL_PWEN2) {
 			assert(value == (PWM_CTL_MODE1 | PWM_CTL_USEF1 | PWM_CTL_MODE2 | PWM_CTL_USEF2 | PWM_CTL_PWEN1 | PWM_CTL_PWEN2));
-			assert(prefill == 16 && !dma_live);
+			assert(prefill == 16 && dma_live);
 			assert(regs[PWM_RNG1 / 4] == 32 && regs[PWM_RNG2 / 4] == 32);
+			starts++;
 		}
 		value &= ~PWM_CTL_CLRF1;
 	} else if (addr == &regs[PWM_FIFO / 4]) {
@@ -129,7 +131,9 @@ static dma_cookie_t dmaengine_submit(struct dma_async_tx_descriptor *desc)
 static void dma_async_issue_pending(struct dma_chan *chan)
 {
 	(void)chan;
-	assert(prefill == 16 && (regs[PWM_CTL / 4] & PWM_CTL_PWEN2));
+	assert(!dma_live);
+	if (!(regs[PWM_CTL / 4] & PWM_CTL_PWEN2))
+		assert(prefill == 16);
 	assert(regs[PWM_DMAC / 4] == (PWM_DMAC_EN | PWM_DMAC_THRESH));
 	dma_live = true;
 }
@@ -174,7 +178,7 @@ static void dev_err(struct device *dev, const char *format, ...)
 	va_list args;
 	(void)dev;
 	assert(scenario != SUCCESS && diagnostics == 0 && terminations == 0);
-	assert(clears == 1 && dma_live && (regs[PWM_CTL / 4] & PWM_CTL_PWEN2));
+	assert(clears == 0 && dma_live && (regs[PWM_CTL / 4] & PWM_CTL_PWEN2));
 	va_start(args, format);
 	vsnprintf(diagnostic, sizeof(diagnostic), format, args);
 	va_end(args);
@@ -193,12 +197,22 @@ static int dmaengine_terminate_sync(struct dma_chan *chan)
 static void frame(struct ws2812 *ctl)
 {
 	char expected[256];
-	terminations = diagnostics = clears = 0;
+	bool was_running = ctl->pwm_running;
+
+	starts = terminations = diagnostics = clears = 0;
 	assert(ws2812_send(ctl) == (scenario == SUCCESS ? 0 : -ETIMEDOUT));
-	assert(terminations == 1 && clears == 2 && reset_held && !dma_live);
-	assert(regs[PWM_CTL / 4] == (PWM_CTL_MODE1 | PWM_CTL_USEF1 | PWM_CTL_MODE2 | PWM_CTL_USEF2));
-	assert(regs[PWM_DMAC / 4] == 0 && !(regs[PWM_STA / 4] & PWM_ERRORS));
+	assert(starts == (was_running ? 0U : 1U));
+	assert(terminations == 1 && !dma_live);
+	assert(ctl->pwm_running == (scenario == SUCCESS));
+	assert(!(regs[PWM_STA / 4] & PWM_ERRORS));
+	if (scenario == SUCCESS) {
+		assert(clears == 0 && (regs[PWM_CTL / 4] & PWM_CTL_PWEN2));
+		assert(regs[PWM_DMAC / 4] == (PWM_DMAC_EN | PWM_DMAC_THRESH));
+	}
 	if (scenario != SUCCESS) {
+		assert(clears == 1 && reset_held);
+		assert(regs[PWM_CTL / 4] == (PWM_CTL_MODE1 | PWM_CTL_USEF1 | PWM_CTL_MODE2 | PWM_CTL_USEF2));
+		assert(regs[PWM_DMAC / 4] == 0);
 		snprintf(expected, sizeof(expected),
 			"%s timeout: PWM_CTL=%#x PWM_STA=%#x PWM_DMAC=%#x rate=2400000 Hz cookie=42 DMA_status=%d residue=%u\n",
 			scenario == DMA_TIMEOUT ? "DMA completion (75 ms)" : "FIFO drain (5 ms)",
@@ -217,6 +231,10 @@ int main(void)
 		.buffer_dma = 123, .buffer_bytes = sizeof(buffer), .rate = 2400000,
 		.reset_us = 300 };
 
+	ws2812_stop(&ctl);
+	scenario = DMA_TIMEOUT;
+	frame(&ctl);
+	scenario = SUCCESS;
 	frame(&ctl);
 	frame(&ctl);
 	scenario = DMA_TIMEOUT;
@@ -227,6 +245,8 @@ int main(void)
 	frame(&ctl);
 	scenario = SUCCESS;
 	frame(&ctl);
-	puts("transfer: actual stop/send, first/repeated frames, disabled FIFO prefill, timeout snapshots before cleanup, DMA termination and recovery OK");
+	ws2812_stop(&ctl);
+	assert(!ctl.pwm_running && reset_held && regs[PWM_DMAC / 4] == 0);
+	puts("transfer: PWM startup, continuous frames, DMA/FIFO timeout cleanup and recovery OK");
 	return 0;
 }
